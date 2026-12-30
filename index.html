@@ -1,0 +1,138 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#FFC107"><title>TWOBuy</title>
+<link rel="manifest" href="manifest.json">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.10.3/sql-wasm.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html5-qrcode/2.3.8/html5-qrcode.min.js"></script>
+<style>
+*{box-sizing:border-box}body{margin:0;font:16px system-ui,sans-serif;background:#F5F5F5;color:#212121;padding-bottom:90px}
+header{background:#FFC107;padding:calc(14px + env(safe-area-inset-top)) 16px 14px}header b{font-size:2rem;display:block}
+main{padding:12px;max-width:720px;margin:auto}
+.g{display:grid;grid-template-columns:1fr 1fr;gap:8px}.c{background:#fff;border-radius:10px;padding:12px;margin-bottom:8px}.c b{display:block;font-size:1.3rem}
+input,select,button{font:inherit;width:100%;padding:13px;margin:4px 0;border:1px solid #ccc;border-radius:8px;background:#fff;color:#212121}
+button{background:#FFC107;border:0;font-weight:700}.r{display:flex;justify-content:space-between;gap:8px;align-items:center;padding:6px 0;border-bottom:1px solid #eee}.r button{width:44px}
+.bad{color:#C62828}nav{position:fixed;bottom:0;left:0;right:0;display:flex;background:#212121;padding-bottom:env(safe-area-inset-bottom)}
+nav button{background:none;color:#fff;margin:0;border-radius:0}nav .on{color:#FFC107}
+.bars{display:flex;gap:6px;height:100px;align-items:flex-end}.bars i{flex:1;background:#FFC107;min-height:2px}
+</style></head><body>
+<header><span id="ht">TWOBuy</span><b id="hv">Loading…</b></header><main id="m"></main>
+<nav id="n"></nav>
+<script>
+const SCHEMA=`
+CREATE TABLE roles(id INTEGER PRIMARY KEY,name TEXT UNIQUE NOT NULL);
+INSERT INTO roles(name) VALUES('Admin'),('Cashier'),('Inventory staff');
+CREATE TABLE users(id INTEGER PRIMARY KEY,role_id INT NOT NULL REFERENCES roles,username TEXT UNIQUE NOT NULL,password_hash TEXT NOT NULL,salt TEXT NOT NULL);
+CREATE TABLE categories(id INTEGER PRIMARY KEY,name TEXT UNIQUE NOT NULL);
+CREATE TABLE suppliers(id INTEGER PRIMARY KEY,name TEXT NOT NULL,contact TEXT,phone TEXT,email TEXT,address TEXT,active INT DEFAULT 1);
+CREATE TABLE customers(id INTEGER PRIMARY KEY,name TEXT NOT NULL,phone TEXT);
+CREATE TABLE products(id INTEGER PRIMARY KEY,name TEXT NOT NULL,sku TEXT UNIQUE,barcode TEXT UNIQUE,category_id INT REFERENCES categories,supplier_id INT REFERENCES suppliers,cost INT NOT NULL CHECK(cost>=0),price INT NOT NULL CHECK(price>=0),min_stock INT DEFAULT 5,unit TEXT DEFAULT 'pc',description TEXT,active INT DEFAULT 1);
+CREATE TABLE inventory(product_id INT PRIMARY KEY REFERENCES products,qty INT NOT NULL DEFAULT 0 CHECK(qty>=0));
+CREATE TABLE sales(id INTEGER PRIMARY KEY,txn_no TEXT UNIQUE NOT NULL,at TEXT DEFAULT(datetime('now','localtime')),user_id INT REFERENCES users,customer_id INT REFERENCES customers,total INT NOT NULL);
+CREATE TABLE sale_items(id INTEGER PRIMARY KEY,sale_id INT NOT NULL REFERENCES sales,product_id INT NOT NULL REFERENCES products,qty INT CHECK(qty>0),price INT,cost INT);
+CREATE TABLE payments(id INTEGER PRIMARY KEY,sale_id INT NOT NULL REFERENCES sales,method TEXT,received INT,change INT);
+CREATE TABLE purchases(id INTEGER PRIMARY KEY,supplier_id INT REFERENCES suppliers,at TEXT,status TEXT DEFAULT 'pending');
+CREATE TABLE purchase_items(id INTEGER PRIMARY KEY,purchase_id INT NOT NULL REFERENCES purchases,product_id INT NOT NULL REFERENCES products,qty INT CHECK(qty>0),received INT DEFAULT 0 CHECK(received<=qty),cost INT);
+CREATE TABLE stock_movements(id INTEGER PRIMARY KEY,product_id INT NOT NULL REFERENCES products,qty INT NOT NULL,reason TEXT NOT NULL,at TEXT DEFAULT(datetime('now','localtime')),user_id INT REFERENCES users);
+CREATE TABLE returns(id INTEGER PRIMARY KEY,sale_item_id INT NOT NULL REFERENCES sale_items,qty INT CHECK(qty>0),at TEXT);
+CREATE TABLE expenses(id INTEGER PRIMARY KEY,note TEXT,amount INT,at TEXT);
+CREATE TABLE audit_logs(id INTEGER PRIMARY KEY,user_id INT REFERENCES users,action TEXT,at TEXT);
+CREATE TABLE store_settings(key TEXT PRIMARY KEY,value TEXT);
+CREATE INDEX i1 ON sales(at);CREATE INDEX i2 ON sale_items(sale_id);
+CREATE TRIGGER t1 AFTER INSERT ON products BEGIN INSERT INTO inventory(product_id) VALUES(NEW.id);END;
+CREATE TRIGGER t2 AFTER INSERT ON stock_movements BEGIN UPDATE inventory SET qty=qty+NEW.qty WHERE product_id=NEW.product_id;END;`;
+let SQL,db,idb,tab='Home',cart=[],cam;
+const $=i=>document.getElementById(i),P=c=>'₱'+(c/100).toFixed(2),esc=s=>String(s).replace(/[&<>"]/g,c=>'&#'+c.charCodeAt()+';');
+const q=(s,a=[])=>{const st=db.prepare(s),o=[];st.bind(a);while(st.step())o.push(st.getAsObject());st.free();return o};
+const req=r=>new Promise((y,n)=>{r.onsuccess=()=>y(r.result);r.onerror=()=>n(r.error)});
+const store=()=>idb.transaction('f','readwrite').objectStore('f');
+async function save(){const d=db.export();db.run('PRAGMA foreign_keys=ON');await req(store().put(d,'db'))}
+async function tx(fn){db.run('BEGIN');try{fn();db.run('COMMIT')}catch(e){db.run('ROLLBACK');alert(/qty>=0/.test(e)?'Not enough stock':e.message);return false}
+ try{await save()}catch(e){alert('Saved in memory only. Back up now: '+e.message)}return true}
+const move=(p,n,why)=>db.run('INSERT INTO stock_movements(product_id,qty,reason,user_id) VALUES(?,?,?,?)',[p,n,why,me.id]);
+const products=()=>q('SELECT p.*,i.qty FROM products p JOIN inventory i ON i.product_id=p.id WHERE active=1 ORDER BY name');
+let me=null,seen=0;
+const TABS={1:['Home','Sell','Stock','Users','Backup'],2:['Home','Sell'],3:['Home','Stock']};
+const can=t=>me&&TABS[me.role_id].includes(t);
+const log=a=>db.run('INSERT INTO audit_logs(user_id,action,at) VALUES(?,?,datetime(\'now\',\'localtime\'))',[me.id,a]);
+const hex=b=>[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('');
+async function hash(pw,salt){const k=await crypto.subtle.importKey('raw',new TextEncoder().encode(pw),'PBKDF2',false,['deriveBits']);
+ return hex(await crypto.subtle.deriveBits({name:'PBKDF2',hash:'SHA-256',salt:new TextEncoder().encode(salt),iterations:210000},k,256))}
+function gate(){const first=!q('SELECT 1 FROM users').length;$('ht').textContent='TWOBuy';$('hv').textContent=first?'Create admin':'Log in';$('n').innerHTML='';
+ $('m').innerHTML=`<input id="un" placeholder="Username" autocapitalize="none"><input id="pw" type="password" placeholder="Password"><button onclick="${first?'addUser(1)':'login()'}">${first?'Create admin account':'Log in'}</button>`}
+let fails=0,until=0;
+async function login(){if(Date.now()<until)return alert('Too many tries. Wait 30 seconds.');
+ const u=q('SELECT * FROM users WHERE username=? AND active=1',[$('un').value.trim().toLowerCase()])[0];
+ if(!u||await hash($('pw').value,u.salt)!=u.password_hash){if(++fails>=5){until=Date.now()+30000;fails=0}return alert('Wrong username or password')}
+ fails=0;me=u;seen=Date.now();await tx(()=>log('Logged in'));go('Home')}
+function logout(){stop();me=null;cart=[];render()}
+async function addUser(first){if(first?q('SELECT 1 FROM users').length:!can('Users'))return;
+ const n=$('un').value.trim().toLowerCase(),pw=$('pw').value,role=first?1:Number($('ro').value);
+ if(!n||pw.length<8)return alert('Enter a username and a password of 8 or more characters');
+ if(q('SELECT 1 FROM users WHERE username=?',[n]).length)return alert('Username already taken');
+ const salt=hex(crypto.getRandomValues(new Uint8Array(16))),h=await hash(pw,salt);
+ if(await tx(()=>{db.run('INSERT INTO users(role_id,username,password_hash,salt) VALUES(?,?,?,?)',[role,n,h,salt]);if(!first)log('Added user '+n)}))render()}
+async function toggle(id){if(!can('Users')||id==me.id||!confirm('Change access for this user?'))return;
+ if(await tx(()=>{db.run('UPDATE users SET active=1-active WHERE id=?',[id]);log('Changed access of user '+id)}))render()}
+function usersView(){return `<div class="c">${q('SELECT u.*,r.name role FROM users u JOIN roles r ON r.id=u.role_id').map(u=>`<div class="r"><span>${esc(u.username)}<br><small>${u.role}${u.active?'':', disabled'}</small></span>${u.id==me.id?'':`<button style="width:auto" onclick="toggle(${u.id})">${u.active?'Disable':'Enable'}</button>`}</div>`).join('')}</div><div class="c">New user<input id="un" placeholder="Username" autocapitalize="none"><input id="pw" type="password" placeholder="Password (8 or more)"><select id="ro"><option value="2">Cashier</option><option value="3">Inventory staff</option><option value="1">Admin</option></select><button onclick="addUser()">Add user</button></div>`}
+addEventListener('pointerdown',()=>{if(me){if(Date.now()-seen>600000)logout();seen=Date.now()}},true);
+addEventListener('keydown',()=>seen=Date.now());
+setInterval(()=>{if(me&&Date.now()-seen>600000)logout()},15000);
+function go(t){if(!can(t))return;stop();tab=t;render()}
+function render(){
+ if(!me)return gate();
+ $('n').innerHTML=TABS[me.role_id].map(t=>`<button class="${t==tab?'on':''}" onclick="go('${t}')">${t}</button>`).join('');
+ const day="date(s.at)=date('now','localtime')"+(me.role_id==2?` AND s.user_id=${me.id}`:''),s=q(`SELECT COALESCE(SUM(total),0) t,COUNT(*) n FROM sales s WHERE ${day}`)[0];
+ $('ht').textContent=me.username+(me.role_id==3?'':', sales today');$('hv').textContent=me.role_id==3?'Inventory':P(s.t);
+ const m=$('m'),ps=products();
+ if(tab=='Home'){
+  const gp=q(`SELECT COALESCE(SUM((x.price-x.cost)*x.qty),0) v FROM sale_items x JOIN sales s ON s.id=x.sale_id WHERE ${day}`)[0].v;
+  const k=[['Transactions',s.n],['Est. gross profit',P(gp)],['Products',ps.length],['Items in stock',ps.reduce((a,p)=>a+p.qty,0)],['Inventory cost',P(ps.reduce((a,p)=>a+p.qty*p.cost,0))],['Low stock',ps.filter(p=>p.qty>0&&p.qty<=p.min_stock).length],['Out of stock',ps.filter(p=>!p.qty).length]];
+  const w=[6,5,4,3,2,1,0].map(d=>q("SELECT COALESCE(SUM(total),0) v FROM sales WHERE date(at)=date('now','localtime',?)",[`-${d} days`])[0].v),max=Math.max(1,...w),show=k.filter((x,i)=>me.role_id==1||(me.role_id==2?i==0:i>1&&i!=4));
+  m.innerHTML=`<div class="g">${show.map(x=>`<div class="c">${x[0]}<b>${x[1]}</b></div>`).join('')}</div>${me.role_id==1?`<div class="c">Last 7 days<div class="bars">${w.map(v=>`<i title="${P(v)}" style="height:${v/max*100}%"></i>`).join('')}</div></div>`:''}${me.role_id==3?'':`<div class="c">Recent sales${q(`SELECT * FROM sales s ${me.role_id==2?'WHERE user_id='+me.id:''} ORDER BY id DESC LIMIT 5`).map(r=>`<div class="r"><span>${r.at}</span>${P(r.total)}</div>`).join('')||'<p>No sales yet. Add stock, then sell.</p>'}</div>`}<button onclick="logout()">Log out</button>`;
+ }else if(tab=='Users'){m.innerHTML=usersView();
+ }else if(tab=='Backup'){
+  m.innerHTML=`<button onclick="backup()">Download backup</button><div class="c">Restore a backup (replaces all data)<input type="file" onchange="restore(this.files[0])"></div>`;
+ }else{
+  m.innerHTML=`<button onclick="scan()">Scan barcode</button><div id="cam"></div><input id="f" placeholder="Name, SKU or barcode" oninput="list()"><div id="l"></div><div id="x"></div>`;
+  list();tab=='Sell'?drawCart():form();
+ }
+}
+function list(){const v=$('f').value.toLowerCase();$('l').innerHTML=v?products().filter(p=>[p.name,p.sku,p.barcode].join(' ').toLowerCase().includes(v)).slice(0,8).map(p=>`<div class="r" onclick="pick(${p.id})"><span>${esc(p.name)}<br><small>${p.qty} left</small></span>${P(p.price)}</div>`).join(''):''}
+async function stop(){const c=cam;cam=null;if(c)try{await c.stop();c.clear()}catch(e){}}
+async function scan(){
+ if(cam)return stop();
+ const F=Html5QrcodeSupportedFormats;cam=new Html5Qrcode('cam',{formatsToSupport:[F.EAN_13,F.EAN_8,F.UPC_A,F.UPC_E,F.CODE_128]});
+ try{await cam.start({facingMode:{exact:'environment'}},{fps:10},async code=>{if(!cam)return;await stop();
+  const p=products().find(p=>p.barcode==code);
+  if(p)pick(p.id);else{alert('Unregistered barcode: '+code);if(tab=='Stock'){form();$('bc').value=code}}})}
+ catch(e){cam=null;alert('Rear camera unavailable. Allow camera access or type the code.')}
+}
+function pick(id){const p=products().find(p=>p.id==id);
+ if(tab=='Sell'){const c=cart.find(c=>c.id==id);if((c?c.n:0)>=p.qty)return alert('Not enough stock');c?c.n++:cart.push({...p,n:1});drawCart()}
+ else $('x').innerHTML=`<div class="c"><b>${esc(p.name)}</b>${p.qty} in stock<input id="am" type="number" inputmode="numeric" min="1" placeholder="Quantity"><select id="why"><option>Stock-in</option><option>Damaged</option><option>Expired</option><option>Internal use</option><option>Missing</option><option>Supplier return</option><option>Other removal</option></select><button onclick="adjust(${id})">Confirm</button></div>`}
+async function adjust(id){if(!can('Stock'))return;const n=Number($('am').value),w=$('why').value;if(!Number.isInteger(n)||n<1)return alert('Enter a whole quantity');if(await tx(()=>move(id,w=='Stock-in'?n:-n,w)))render()}
+function form(){$('x').innerHTML=`<div class="c">New product<input id="nm" placeholder="Name"><input id="bc" placeholder="Barcode"><input id="sk" placeholder="SKU"><input id="co" type="number" placeholder="Cost ₱"><input id="pr" type="number" placeholder="Selling price ₱"><input id="qt" type="number" placeholder="Starting quantity"><button onclick="add()">Save product</button></div>`}
+async function add(){if(!can('Stock'))return;const v=i=>$(i).value.trim();if(!v('nm')||!v('co')||!v('pr'))return alert('Name, cost and price are required');
+ if(await tx(()=>{db.run('INSERT INTO products(name,barcode,sku,cost,price) VALUES(?,?,?,?,?)',[v('nm'),v('bc')||null,v('sk')||null,Math.round(v('co')*100),Math.round(v('pr')*100)]);const n=Math.floor(v('qt'));if(n)move(q('SELECT last_insert_rowid() i')[0].i,n,'Opening stock')}))render()}
+const total=()=>cart.reduce((a,c)=>a+c.price*c.n,0);
+function qty(i,d){const c=cart[i];if(d>0)return pick(c.id);if(!--c.n)cart.splice(i,1);drawCart()}
+function drawCart(){$('x').innerHTML=cart.length?`<div class="c">${cart.map((c,i)=>`<div class="r"><span style="flex:1">${esc(c.name)}<br>${c.n} × ${P(c.price)}</span><button onclick="qty(${i},-1)">−</button><button onclick="qty(${i},1)">+</button></div>`).join('')}<b>Total ${P(total())}</b><select id="me"><option>Cash</option><option>Card</option><option>E-wallet</option><option>Bank transfer</option><option>Other</option></select><input id="rc" type="number" inputmode="decimal" placeholder="Cash received ₱"><button onclick="pay()">Complete sale</button></div>`:''}
+let busy;
+async function pay(){if(busy||!can('Sell'))return;const t=total(),me=$('me').value,r=me=='Cash'?Math.round($('rc').value*100):t;if(r<t)return alert('Amount received is short');busy=1;
+ const ok=await tx(()=>{db.run('INSERT INTO sales(txn_no,total,user_id) VALUES(?,?,?)',['T'+Date.now(),t,me.id]);const s=q('SELECT last_insert_rowid() i')[0].i;
+  cart.forEach(c=>{db.run('INSERT INTO sale_items(sale_id,product_id,qty,price,cost) VALUES(?,?,?,?,?)',[s,c.id,c.n,c.price,c.cost]);move(c.id,-c.n,'Sale')});
+  db.run('INSERT INTO payments(sale_id,method,received,change) VALUES(?,?,?,?)',[s,me,r,r-t])});
+ busy=0;if(ok){alert('Sale saved. Change '+P(r-t));cart=[];render()}}
+function backup(){if(!can('Backup'))return;const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([db.export()]));db.run('PRAGMA foreign_keys=ON');a.download='twobuy-backup.db';a.click()}
+function migrate(){try{db.run('ALTER TABLE users ADD active INT DEFAULT 1')}catch(e){}}
+async function restore(f){if(!can('Backup')||!f||!confirm('Replace ALL current data with this backup?'))return;try{const n=new SQL.Database(new Uint8Array(await f.arrayBuffer()));n.exec('SELECT 1 FROM products,sales,inventory LIMIT 1');db=n;migrate();await save();logout()}catch(e){alert('Not a valid TWOBuy backup')}}
+(async()=>{try{
+ if('serviceWorker'in navigator)navigator.serviceWorker.register('sw.js');
+ SQL=await initSqlJs({locateFile:f=>'https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.10.3/'+f});
+ const o=indexedDB.open('twobuy',1);o.onupgradeneeded=()=>o.result.createObjectStore('f');idb=await req(o);
+ const d=await req(store().get('db'));db=new SQL.Database(d);db.run('PRAGMA foreign_keys=ON');
+ if(!d){db.run(SCHEMA);await save()}
+ migrate();await save();
+ navigator.storage?.persist?.();render();
+}catch(e){$('hv').textContent='Could not start';$('m').textContent=e.message}})();
+</script></body></html>
